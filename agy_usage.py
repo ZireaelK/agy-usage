@@ -248,6 +248,37 @@ def extract_quota_buckets(usage_payload: dict[str, Any] | None) -> dict[str, dic
     return buckets
 
 
+def record_passive_snapshot(
+    state: dict[str, Any], buckets: dict[str, dict[str, Any]], now: datetime.datetime
+) -> None:
+    """Record a lightweight quota snapshot (at most once per 60s) so `--calibrate` works in one step."""
+    gw = buckets.get("gemini-weekly")
+    if not gw or not isinstance(gw.get("remaining_fraction"), (int, float)):
+        return
+    g5 = buckets.get("gemini-5h")
+    snaps = state.setdefault("snapshots", [])
+    if snaps:
+        try:
+            last_ts = parse_iso_utc(snaps[-1]["ts"])
+            if (now - last_ts).total_seconds() < 60:
+                return
+        except Exception:
+            pass
+    snaps.append(
+        {
+            "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "gemini_weekly": float(gw["remaining_fraction"]),
+            "gemini_5h": (
+                float(g5["remaining_fraction"])
+                if g5 and isinstance(g5.get("remaining_fraction"), (int, float))
+                else None
+            ),
+            "weekly_reset": gw.get("reset_time"),
+        }
+    )
+    state["snapshots"] = snaps[-50:]
+
+
 def record_cycle_from_buckets(
     state: dict[str, Any], buckets: dict[str, dict[str, Any]], now: datetime.datetime
 ) -> dict[str, Any] | None:
@@ -701,6 +732,7 @@ def print_report(
     top_n: int,
     share_mode: bool,
     quota_error: str | None = None,
+    calibration_meta: dict[str, Any] | None = None,
 ) -> None:
     start_dt = parse_iso_utc(report["window"]["start"])
     end_dt = parse_iso_utc(report["window"]["end"])
@@ -760,10 +792,19 @@ def print_report(
             right_align={1, 2, 3, 4, 5, 6, 7},
         )
     )
-    print(
-        "\nNote: Est.Wk% estimates Gemini weekly quota share using weighted tokens "
-        "(in=1x, cache=0.1x, out=6x, >200K=2x). Run --calibrate to tune for your tier."
-    )
+    cal = calibration_meta or {}
+    if cal.get("calibrated_at"):
+        cal_day = str(cal["calibrated_at"])[:10]
+        cal_rate = cal.get("rate_per_weighted_token", DEFAULT_WEIGHTS["rate_per_weighted_token"])
+        print(
+            f"\nNote: Est.Wk% uses your local calibrated rate ({cal_rate:.2e}/wtok, calibrated {cal_day}; "
+            "weights: in=1x, cache=0.1x, out=6x, >200K=2x)."
+        )
+    else:
+        print(
+            "\nNote: Est.Wk% uses a default Ultra-tier baseline (in=1x, cache=0.1x, out=6x, >200K=2x). "
+            "On Pro or other tiers, run `--calibrate --apply` to calibrate for your own plan."
+        )
 
     if share_mode:
         return
@@ -886,7 +927,9 @@ def handle_calibrate(
     print(f"  Measured rate           : {measured_rate:.4e} weekly-frac / weighted-tok")
 
     if apply_update:
-        state.setdefault("weights", {})["rate_per_weighted_token"] = measured_rate
+        w_cfg = state.setdefault("weights", {})
+        w_cfg["rate_per_weighted_token"] = measured_rate
+        w_cfg["calibrated_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         print("\nUpdated saved calibration rate in ~/.gemini/agy-usage-state.json.")
     else:
         print("\nDry run only. Pass `--calibrate --apply` to save this measured rate.")
@@ -945,9 +988,11 @@ def main(argv: list[str] | None = None) -> int:
         usage_payload, quota_error = fetch_agy_usage(agy_bin_override=args.agy_bin)
         buckets = extract_quota_buckets(usage_payload)
         current_cycle = record_cycle_from_buckets(state, buckets, now)
-        if current_cycle is not None:
+        if buckets:
+            record_passive_snapshot(state, buckets, now)
+        if current_cycle is not None or buckets:
             save_state(state)
-        elif buckets and not quota_error:
+        if buckets and current_cycle is None and not quota_error:
             quota_error = "no weekly reset_time returned yet (unused or API-key mode)"
 
     cycles = state.get("cycles") or []
@@ -1028,6 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
         top_n=args.top,
         share_mode=args.share,
         quota_error=quota_error,
+        calibration_meta=state.get("weights"),
     )
     return 0
 

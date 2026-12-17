@@ -1,21 +1,24 @@
 # agy-usage
 
-零依赖（仅 Python 3.9+ 标准库）的 **Google Antigravity** 本地 Token 与周额度周期统计工具，同时支持 `agy` CLI（含 `remote-control`）和 Antigravity 桌面 App / IDE。
+[English](README.md) | [简体中文](README_ZH.md)
 
-适合 Google One 家庭共享套餐成员各自安装在本地查看用量与脱敏对账。
+Zero-dependency (Python 3.9+ stdlib only) local token and weekly-quota-cycle usage inspector for **Google Antigravity**, supporting both `agy` CLI (including `agy remote-control`) and the Antigravity Desktop App / IDE.
 
-## 功能
+Designed for individuals who want per-session / per-model visibility (especially when `/context` and `/usage` are unavailable in `remote-control`), and for **Google One Family Plan** members who share a pooled Antigravity quota while keeping conversation histories strictly local and private.
 
-- **自动对齐周额度周期**：调用 `agy usage --json` 读取 `gemini-weekly.reset_time`，精确切分本周期（`reset_time - 7 天` 至今）内每一步的 `created_at`（跨周长会话不会被误算）。
-- **区分模型与长上下文**：按模型拆分 **新增输入 (`New In`) / 缓存命中 (`Cache Read`) / 输出含思考 (`Out+Think`)** 与 `>200K` 占比，并折算估算的周额度占比（`Est.Wk%`）。
-- **会话明细与子 Agent 归并**：自动将原生子 agent 归并到父会话，按消耗排序。
-- **历史周期记录**：每次运行自动将发现的周周期记录到 `~/.gemini/agy-usage-state.json`，支持 `--cycles` / `--cycle <N>` 回查历次周周期。
-- **家庭脱敏汇总 (`--share`)**：仅输出周期、共享池剩余额度、各模型 Token 与估算 `%`，**不包含任何会话 ID、标题或内容**，可直接发群对账。
-- **本地校准 (`--calibrate`)**：记录前后两次 `agy usage` 快照并对照期间本机消耗，按实际套餐标定 `Est.Wk%` 系数。
+## Features
 
-## 安装（30 秒上手）
+- **Automatic Weekly Cycle Alignment**: Queries `agy usage --json` for `gemini-weekly.reset_time` and slices every local step precisely by `created_at` (`reset_time - 7 days` to now), so multi-week conversations are split accurately across cycles.
+- **Per-Model & Long-Context Breakdown**: Separates **New In** (uncached `input_tokens`), **Cache Read** (`cache_read_tokens`), **Out+Think** (`output_tokens`), `>200K` long-context share, and estimated weekly quota percentage (`Est.Wk%`).
+- **Per-Conversation Ranking & Subagent Rollup**: Automatically rolls native subagents up into their root conversation via `conversation_summaries.db` (strictly read-only).
+- **Historical Cycle Tracking**: Persists discovered `(cycle_start, reset_time)` boundaries to `~/.gemini/agy-usage-state.json` so you can revisit past cycles with `--cycles` and `--cycle <N>`.
+- **Privacy-Safe Family Summary (`--share`)**: Prints only the time window, pool quota remaining, and per-model aggregates — **zero conversation IDs, titles, or content**.
+- **Built-in Plan Calibration (`--calibrate`)**: Measures your actual weekly quota consumption rate against local weighted tokens for any subscription tier.
+- **Cross-Surface & Cross-Platform**: Automatically scans both `~/.gemini/antigravity-cli/brain` (CLI / `remote-control`) and `~/.gemini/antigravity/brain` (Desktop App / IDE) on Linux, macOS, and Windows.
 
-仅需本机有 Python 3.9+（无需 `pip install`）：
+## Installation
+
+Requires only Python 3.9+ (no `pip install`).
 
 ### macOS / Linux
 
@@ -24,18 +27,18 @@ git clone https://github.com/ZireaelK/agy-usage.git
 cd agy-usage
 chmod +x agy_usage.py
 
-# 1. 安装终端命令（确保 ~/.local/bin 在 PATH 中）
+# 1. Install CLI command (ensure ~/.local/bin is in your PATH)
 mkdir -p ~/.local/bin
 ln -sf "$(pwd)/agy_usage.py" ~/.local/bin/agy-usage
 
-# 2. 可选：安装为 Antigravity Skill（方便在 remote-control 对话里直接发“看本周用量”）
+# 2. Optional: install as an Antigravity Skill (triggers in `agy remote-control` chat)
 mkdir -p ~/.gemini/config/skills
 ln -sf "$(pwd)/skill" ~/.gemini/config/skills/agy-usage
 ```
 
-### Windows（PowerShell）
+### Windows (PowerShell)
 
-直接克隆后运行脚本即可，无需软链：
+Run directly with Python — no symlinks required:
 
 ```powershell
 git clone https://github.com/ZireaelK/agy-usage.git
@@ -44,39 +47,51 @@ python .\agy_usage.py
 python .\agy_usage.py --share
 ```
 
-> 脚本会自动扫描 `~/.gemini/antigravity-cli/brain`（CLI / `remote-control`）和 `~/.gemini/antigravity/brain`（桌面 App / IDE）。
-
-## 常用命令
+## Common Commands
 
 ```bash
-# 查看当前周额度周期（默认）
+# Current weekly quota cycle (default)
 agy-usage
 
-# 生成家庭脱敏汇总（无会话标题/ID，方便直接贴到群里）
+# Privacy-safe summary for family group sharing (no session IDs or titles)
 agy-usage --share
 
-# 查看最近 7 天 / 自定义日期范围
+# Rolling window or explicit date/time range
 agy-usage --days 7
+agy-usage --since "2026-12-13 11:10"
 agy-usage --since 2026-12-10 --until 2026-12-17
 
-# 查看已记录的历史周周期 / 回查上一周期
+# List recorded weekly cycles / inspect a previous cycle
 agy-usage --cycles
 agy-usage --cycle 1
 
-# 显示更多会话（0 = 全部）或输出 JSON
+# Show more (or all) conversations, or emit JSON
 agy-usage --top 30
+agy-usage --top 0
 agy-usage --share --json
 
-# 离线模式（不调 agy usage，仅读本地日志）
+# Offline mode or custom `agy` binary path
 agy-usage --no-quota --days 7
+agy-usage --agy-bin /opt/homebrew/bin/agy
 
-# 实测校准系数（先跑一次记基线，自己用几轮后再加 --apply 保存）
-agy-usage --calibrate
-agy-usage --calibrate --apply
+# Calibrate `Est.Wk%` for your specific subscription tier
+agy-usage --calibrate           # dry run (or record baseline snapshot)
+agy-usage --calibrate --apply   # save the measured rate locally
 ```
 
-## 说明与限制
+## Important: Plan Tiers & `Est.Wk%` Calibration
 
-- **仅统计本机日志**：若同一人使用多台电脑，需在各台机器分别运行后汇总；纯云端 Hosted Remote Agents 的消费不会写入本地 `brain/` 目录。
-- **`Est.Wk%` 为加权估算值**：按典型 Gemini 计价权重（新增输入 `1x`、缓存命中 `0.1x`、输出 `6x`、`>200K` 长上下文 `2x`）估算；如需更贴合当前套餐，可在其他家庭成员空闲时运行两次 `--calibrate --apply` 实测标定。
-- **建议定期跑一次**：每次新周周期开始后至少运行一次 `agy-usage`（或配个每天一次的定时任务），即可把历次周周期边界完整记录下来，方便日后按 `--cycle` 回溯。
+The built-in default `Est.Wk%` rate (`8.75e-10` weekly fraction per weighted input-equivalent token, using `in=1x`, `cache=0.1x`, `out=6x`, `>200K=2x`) was empirically calibrated on a **high-quota Google AI Ultra** pool.
+
+- **If you are on Google AI Pro or another tier / quota size**, the default `Est.Wk%` will **not** match your plan's absolute percentage until you calibrate it (the raw token columns `New In / Cache Read / Out+Think / Total / >200K` are always exact).
+- **How to calibrate (takes ~1 minute)**:
+  1. Run `agy-usage` (normal runs automatically record passive quota snapshots) or `agy-usage --calibrate` during a quiet moment when other family members are idle.
+  2. Run a few turns in Antigravity.
+  3. Run `agy-usage --calibrate --apply` — check that `ratio Δ5h/Δwk` is close to `4.00x` (indicating no concurrent usage from others), and your plan's exact rate is saved to `~/.gemini/agy-usage-state.json`.
+- **Shared Family Plan Tip**: Even if quotas change silently over time, comparing family members by normalizing each member's `Est.Wk%` (or weighted tokens) against the pool's total `used %` remains fair and accurate as long as everyone shares the same pool.
+
+## Notes & Limitations
+
+- **Local transcripts only**: If a member uses multiple machines, run `agy-usage` on each machine and sum the results. Cloud-only Hosted Remote Agents do not write transcripts into local `brain/` directories.
+- **Desktop App without `agy` CLI**: Automatic weekly-cycle detection calls `agy usage --json`. If a machine only has Antigravity Desktop App installed, either install the `agy` CLI (which shares login state with the App) or pass `--since "YYYY-MM-DD HH:MM"` manually.
+- **Recording historical cycles**: Run `agy-usage` at least once per weekly cycle (or via a daily cron job) so each cycle boundary is persisted for future `--cycle` lookups.
