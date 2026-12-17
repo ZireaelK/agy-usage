@@ -89,7 +89,17 @@ def default_data_dirs() -> list[Path]:
     return [p for p in candidates if (p / "brain").is_dir()]
 
 
-def find_agy_binary() -> str | None:
+def find_agy_binary(explicit: str | None = None) -> str | None:
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return str(p)
+        return None
+    env_bin = os.environ.get("AGY_BIN")
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_file():
+            return str(p)
     found = shutil.which("agy")
     if found:
         return found
@@ -97,6 +107,8 @@ def find_agy_binary() -> str | None:
     for candidate in (
         home / ".local" / "bin" / "agy",
         home / ".local" / "bin" / "agy.exe",
+        home / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+        Path("/opt/homebrew/bin/agy"),
         Path("/usr/local/bin/agy"),
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -145,10 +157,40 @@ def get_effective_weights(state: dict[str, Any]) -> dict[str, Any]:
     return w
 
 
-def fetch_agy_usage(timeout: int = 25) -> dict[str, Any] | None:
-    agy_bin = find_agy_binary()
-    if not agy_bin:
+def parse_json_payload(text: str) -> dict[str, Any] | None:
+    text = text.strip()
+    if not text:
         return None
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    # Fallback: scan for JSON object(s) after any leading warning lines.
+    decoder = json.JSONDecoder()
+    idx = 0
+    best: dict[str, Any] | None = None
+    while True:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                best = obj
+            idx = end
+        except Exception:
+            idx = pos + 1
+    return best
+
+
+def fetch_agy_usage(
+    timeout: int = 30, agy_bin_override: str | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    agy_bin = find_agy_binary(agy_bin_override)
+    if not agy_bin:
+        return None, "agy CLI not found in PATH / standard install locations"
     try:
         proc = subprocess.run(
             [agy_bin, "usage", "--json"],
@@ -157,24 +199,29 @@ def fetch_agy_usage(timeout: int = 25) -> dict[str, Any] | None:
             timeout=timeout,
             check=False,
         )
-    except Exception:
-        return None
+    except subprocess.TimeoutExpired:
+        return None, f"`{agy_bin} usage --json` timed out after {timeout}s"
+    except Exception as exc:
+        return None, f"failed to run `{agy_bin} usage --json`: {exc}"
 
-    output = (proc.stdout or "").strip()
-    if not output:
-        return None
+    payload = parse_json_payload(proc.stdout or "")
+    if payload and payload.get("status") == "SUCCESS":
+        return payload, None
 
-    # Handle potential warning lines before the JSON line.
-    for line in reversed(output.splitlines()):
+    err_text = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+    first_line = ""
+    for line in err_text.splitlines():
         line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
-            try:
-                payload = json.loads(line)
-                if isinstance(payload, dict) and payload.get("status") == "SUCCESS":
-                    return payload
-            except Exception:
-                continue
-    return None
+        if line and not line.startswith("W"):
+            first_line = line[:140]
+            break
+    if not first_line and err_text:
+        first_line = err_text.splitlines()[0][:140]
+    if proc.returncode != 0:
+        return None, f"`agy usage --json` exited {proc.returncode}: {first_line or 'no output'}"
+    if payload:
+        return None, f"`agy usage --json` status={payload.get('status')}: {first_line}"
+    return None, f"`agy usage --json` returned non-JSON output: {first_line or 'empty'}"
 
 
 def extract_quota_buckets(usage_payload: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
@@ -614,9 +661,12 @@ def truncate_display(s: str, max_w: int) -> str:
     return "".join(out)
 
 
-def print_quota_header(buckets: dict[str, dict[str, Any]]) -> None:
+def print_quota_header(
+    buckets: dict[str, dict[str, Any]], quota_error: str | None = None
+) -> None:
     if not buckets:
-        print("Quota: (unavailable / offline mode)")
+        reason = quota_error or "offline mode"
+        print(f"Quota         : unavailable ({reason})")
         return
     gw = buckets.get("gemini-weekly")
     g5 = buckets.get("gemini-5h")
@@ -650,6 +700,7 @@ def print_report(
     label: str,
     top_n: int,
     share_mode: bool,
+    quota_error: str | None = None,
 ) -> None:
     start_dt = parse_iso_utc(report["window"]["start"])
     end_dt = parse_iso_utc(report["window"]["end"])
@@ -657,12 +708,12 @@ def print_report(
     if share_mode:
         print(f"=== Antigravity Usage Summary ({label}) ===")
         print(f"Window: {fmt_local(start_dt)} -> {fmt_local(end_dt)}")
-        print_quota_header(buckets)
+        print_quota_header(buckets, quota_error)
         print()
     else:
         print(f"=== Antigravity Usage Report: {label} ===")
         print(f"Window        : {fmt_local(start_dt)} -> {fmt_local(end_dt)}")
-        print_quota_header(buckets)
+        print_quota_header(buckets, quota_error)
         print(
             f"Local Scope   : {report['root_conversations']} conversations"
             + (f" (+{report['subagent_dirs']} subagents rolled up)" if report["subagent_dirs"] else "")
@@ -754,15 +805,22 @@ def print_report(
 
 
 def handle_calibrate(
-    data_dirs: list[Path], state: dict[str, Any], apply_update: bool
+    data_dirs: list[Path],
+    state: dict[str, Any],
+    apply_update: bool,
+    agy_bin_override: str | None = None,
 ) -> int:
     now = utc_now()
-    usage_payload = fetch_agy_usage()
+    usage_payload, quota_error = fetch_agy_usage(agy_bin_override=agy_bin_override)
     buckets = extract_quota_buckets(usage_payload)
     gw = buckets.get("gemini-weekly")
     g5 = buckets.get("gemini-5h")
     if not gw or not isinstance(gw.get("remaining_fraction"), (int, float)):
-        print("Error: could not read gemini-weekly remaining_fraction from `agy usage --json`.", file=sys.stderr)
+        detail = f" ({quota_error})" if quota_error else ""
+        print(
+            f"Error: could not read gemini-weekly remaining_fraction from `agy usage --json`{detail}.",
+            file=sys.stderr,
+        )
         return 1
 
     record_cycle_from_buckets(state, buckets, now)
@@ -864,6 +922,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--share", action="store_true", help="Privacy-safe summary without conversation IDs or titles.")
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     parser.add_argument("--no-quota", action="store_true", help="Skip calling `agy usage --json`.")
+    parser.add_argument("--agy-bin", type=str, help="Explicit path to the `agy` CLI binary.")
     parser.add_argument("--calibrate", action="store_true", help="Record a quota snapshot and measure calibration rate.")
     parser.add_argument("--apply", action="store_true", help="With --calibrate, persist the newly measured rate.")
     parser.add_argument("--data-dir", action="append", help="Override Antigravity data dir (can be specified multiple times).")
@@ -873,18 +932,23 @@ def main(argv: list[str] | None = None) -> int:
     state = load_state()
 
     if args.calibrate:
-        return handle_calibrate(data_dirs, state, apply_update=args.apply)
+        return handle_calibrate(
+            data_dirs, state, apply_update=args.apply, agy_bin_override=args.agy_bin
+        )
 
     now = utc_now()
     buckets: dict[str, dict[str, Any]] = {}
+    quota_error: str | None = None
     current_cycle = None
 
     if not args.no_quota:
-        usage_payload = fetch_agy_usage()
+        usage_payload, quota_error = fetch_agy_usage(agy_bin_override=args.agy_bin)
         buckets = extract_quota_buckets(usage_payload)
         current_cycle = record_cycle_from_buckets(state, buckets, now)
         if current_cycle is not None:
             save_state(state)
+        elif buckets and not quota_error:
+            quota_error = "no weekly reset_time returned yet (unused or API-key mode)"
 
     cycles = state.get("cycles") or []
 
@@ -957,7 +1021,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out_obj, ensure_ascii=False, indent=2))
         return 0
 
-    print_report(report, buckets, label=label, top_n=args.top, share_mode=args.share)
+    print_report(
+        report,
+        buckets,
+        label=label,
+        top_n=args.top,
+        share_mode=args.share,
+        quota_error=quota_error,
+    )
     return 0
 
 
