@@ -77,6 +77,14 @@ agy-usage --agy-bin /opt/homebrew/bin/agy
 # 实测校准当前套餐的 Est.Wk% 系数
 agy-usage --calibrate          # 预演或记录基线快照
 agy-usage --calibrate --apply  # 将实测系数保存到本地
+
+# 同套餐家庭成员间导出 / 导入校准系数（不覆盖对方历史周期）
+agy-usage --export-calibration
+agy-usage --import-calibration /path/to/weights.json
+
+# 完整正交实测标定（同时测 cache / output / >200K / Carbon / Helium 相对倍率，总消耗约 0.1%~0.2%）
+python3 calibrate_bench.py --preflight
+python3 calibrate_bench.py     # 自动避开整点任务区间（仅在每小时 :18..:52 内执行）
 ```
 
 ## 重要说明：不同套餐与 `Est.Wk%` 校准

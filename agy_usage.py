@@ -36,6 +36,7 @@ DEFAULT_WEIGHTS = {
     "model_mult": {
         "neon": 1.0,
         "carbon": 0.9,
+        "helium": 0.25,
         "hydrogen": 0.25,
         "argon": 0.25,
         "flash": 0.25,
@@ -819,7 +820,7 @@ def print_report(
         last_s = parse_iso_utc(c["last_active"]).astimezone(local_tz()).strftime("%m-%d %H:%M")
         sub_tag = f" (+{c['subagent_count']})" if c["subagent_count"] else ""
         top_models = ", ".join(
-            f"{m['model'].replace('gemini-4-', '')}:{fmt_tokens(m['total_tokens'])}"
+            f"{m['model'].replace('gemini-4-', '').replace('gemini-', '')}:{fmt_tokens(m['total_tokens'])}"
             for m in c["models"][:2]
         )
         c_rows.append(
@@ -938,6 +939,61 @@ def handle_calibrate(
     return 0
 
 
+def handle_export_calibration(state: dict[str, Any]) -> int:
+    weights = get_effective_weights(state)
+    saved = state.get("weights") or {}
+    payload = {
+        "weights": weights,
+        "calibrated_at": saved.get("calibrated_at"),
+        "source": "local_calibrated" if saved.get("calibrated_at") else "default_baseline",
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def handle_import_calibration(state: dict[str, Any], raw_or_path: str) -> int:
+    text = raw_or_path.strip()
+    p = Path(text).expanduser()
+    if p.is_file():
+        text = p.read_text(encoding="utf-8")
+    try:
+        obj = json.loads(text)
+    except Exception as exc:
+        print(f"Error: invalid JSON for --import-calibration: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(obj, dict):
+        print("Error: expected a JSON object.", file=sys.stderr)
+        return 1
+
+    # Accept either {"weights": {...}, "calibrated_at": ...} or a direct weights dict.
+    incoming = obj.get("weights") if isinstance(obj.get("weights"), dict) else obj
+    w_cfg = state.setdefault("weights", {})
+    applied_keys = []
+    for k in ("cache_read", "output", "gt200k_mult", "rate_per_weighted_token"):
+        if k in incoming and isinstance(incoming[k], (int, float)) and incoming[k] > 0:
+            w_cfg[k] = float(incoming[k])
+            applied_keys.append(k)
+    if isinstance(incoming.get("model_mult"), dict):
+        mm = w_cfg.setdefault("model_mult", {})
+        for mk, mv in incoming["model_mult"].items():
+            if isinstance(mv, (int, float)) and mv > 0:
+                mm[str(mk).lower()] = float(mv)
+        applied_keys.append("model_mult")
+    cal_at = obj.get("calibrated_at") or incoming.get("calibrated_at")
+    if isinstance(cal_at, str) and cal_at:
+        w_cfg["calibrated_at"] = cal_at
+    elif "calibrated_at" not in w_cfg:
+        w_cfg["calibrated_at"] = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if not applied_keys:
+        print("Error: no recognized positive numeric weight fields found.", file=sys.stderr)
+        return 1
+
+    save_state(state)
+    print(f"Imported calibration fields ({', '.join(applied_keys)}) into {STATE_PATH}.")
+    return 0
+
+
 def parse_date_arg(value: str, is_end: bool = False) -> datetime.datetime:
     value = value.strip()
     if len(value) == 10:
@@ -968,12 +1024,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agy-bin", type=str, help="Explicit path to the `agy` CLI binary.")
     parser.add_argument("--calibrate", action="store_true", help="Record a quota snapshot and measure calibration rate.")
     parser.add_argument("--apply", action="store_true", help="With --calibrate, persist the newly measured rate.")
+    parser.add_argument("--export-calibration", action="store_true", help="Print current calibration weights JSON for sharing within the same plan tier.")
+    parser.add_argument("--import-calibration", type=str, metavar="JSON_OR_FILE", help="Merge calibration weights from a JSON string or file without overwriting local cycles.")
     parser.add_argument("--data-dir", action="append", help="Override Antigravity data dir (can be specified multiple times).")
     args = parser.parse_args(argv)
 
     data_dirs = [Path(p).expanduser() for p in args.data_dir] if args.data_dir else default_data_dirs()
     state = load_state()
 
+    if args.export_calibration:
+        return handle_export_calibration(state)
+    if args.import_calibration:
+        return handle_import_calibration(state, args.import_calibration)
     if args.calibrate:
         return handle_calibrate(
             data_dirs, state, apply_update=args.apply, agy_bin_override=args.agy_bin

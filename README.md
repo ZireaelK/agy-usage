@@ -77,6 +77,14 @@ agy-usage --agy-bin /opt/homebrew/bin/agy
 # Calibrate `Est.Wk%` for your specific subscription tier
 agy-usage --calibrate           # dry run (or record baseline snapshot)
 agy-usage --calibrate --apply   # save the measured rate locally
+
+# Share or import calibrated weights across family members on the SAME tier
+agy-usage --export-calibration
+agy-usage --import-calibration /path/to/weights.json
+
+# Full orthogonal benchmark (measures cache/output/>200K/Carbon/Helium ratios; ~0.1–0.2% Ultra cost)
+python3 calibrate_bench.py --preflight
+python3 calibrate_bench.py      # auto-avoids top-of-hour (:00..:17, :53..:59)
 ```
 
 ## Important: Plan Tiers & `Est.Wk%` Calibration
