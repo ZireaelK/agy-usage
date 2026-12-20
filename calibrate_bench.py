@@ -471,12 +471,16 @@ def run_probe_group(
             "headless_turns": headless_turns,
         }
         results.append(p1_rec)
+        ratio_s = f"{q_eval['ratio_5h_to_wk']:.2f}x" if q_eval["ratio_5h_to_wk"] is not None else "N/A"
+        status_s = (
+            f"[CONTAMINATED: {q_eval['contamination_reason']}]"
+            if q_eval["contaminated"]
+            else "[CLEAN]"
+        )
         log(
             f"  {probe_name}: in={tp_stats['input_tokens']:,} cache={tp_stats['cache_read_tokens']:,} "
             f"out={tp_stats['output_tokens']:,} max_ctx={tp_stats['max_prompt_tokens']:,} | "
-            f"Δwk={q_eval['delta_weekly']*100:.5f}% "
-            f"ratio={f'{q_eval[\"ratio_5h_to_wk\"]:.2f}x' if q_eval['ratio_5h_to_wk'] is not None else 'N/A'} "
-            f"{'[CONTAMINATED: ' + q_eval['contamination_reason'] + ']' if q_eval['contaminated'] else '[CLEAN]'}"
+            f"Δwk={q_eval['delta_weekly']*100:.5f}% ratio={ratio_s} {status_s}"
         )
 
         # Phase 2: remaining turns on the SAME open session (cache-hit probe)
@@ -511,12 +515,16 @@ def run_probe_group(
                 "headless_turns": headless_turns2,
             }
             results.append(p2_rec)
+            ratio_s2 = f"{q_eval2['ratio_5h_to_wk']:.2f}x" if q_eval2["ratio_5h_to_wk"] is not None else "N/A"
+            status_s2 = (
+                f"[CONTAMINATED: {q_eval2['contamination_reason']}]"
+                if q_eval2["contaminated"]
+                else "[CLEAN]"
+            )
             log(
                 f"  {p2_name}: in={tp_stats2['input_tokens']:,} cache={tp_stats2['cache_read_tokens']:,} "
                 f"out={tp_stats2['output_tokens']:,} max_ctx={tp_stats2['max_prompt_tokens']:,} | "
-                f"Δwk={q_eval2['delta_weekly']*100:.5f}% "
-                f"ratio={f'{q_eval2[\"ratio_5h_to_wk\"]:.2f}x' if q_eval2['ratio_5h_to_wk'] is not None else 'N/A'} "
-                f"{'[CONTAMINATED: ' + q_eval2['contamination_reason'] + ']' if q_eval2['contaminated'] else '[CLEAN]'}"
+                f"Δwk={q_eval2['delta_weekly']*100:.5f}% ratio={ratio_s2} {status_s2}"
             )
 
         return results, sess.conversation_id
