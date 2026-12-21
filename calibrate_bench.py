@@ -184,6 +184,36 @@ def read_quota_snapshot(agy_bin: str) -> tuple[dict[str, Any] | None, str | None
     }, None
 
 
+def parse_start_at(value: str, now: datetime.datetime | None = None) -> datetime.datetime:
+    """Parse local start time as 'HH:MM' (next occurrence) or 'YYYY-MM-DD HH:MM'."""
+    now = now or datetime.datetime.now()
+    s = value.strip()
+    if re.fullmatch(r"\d{1,2}:\d{2}", s):
+        hh, mm = (int(x) for x in s.split(":"))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"invalid HH:MM time: {value!r}")
+        target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if target <= now:
+            target += datetime.timedelta(days=1)
+        return target
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"unsupported --start-at format {value!r}; use 'HH:MM' or 'YYYY-MM-DD HH:MM'")
+
+
+def wait_until(target: datetime.datetime) -> None:
+    while True:
+        now = datetime.datetime.now()
+        rem = (target - now).total_seconds()
+        if rem <= 0:
+            log(f"Reached scheduled start time {target.strftime('%Y-%m-%d %H:%M:%S')}.")
+            return
+        time.sleep(min(rem, 30.0))
+
+
 def wait_for_safe_minute(safe_start: int, safe_end: int, enabled: bool) -> None:
     if not enabled:
         return
@@ -743,6 +773,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--safe-min-start", type=int, default=18, help="Safe minute window start (default: 18, avoids :00 hourly jobs).")
     parser.add_argument("--safe-min-end", type=int, default=52, help="Safe minute window end (default: 52).")
     parser.add_argument("--no-hour-guard", action="store_true", help="Disable top-of-hour minute guard.")
+    parser.add_argument("--start-at", type=str, help="Wait until local time before running probes (e.g. '03:30' or '2026-12-22 03:30'). Runs preflight immediately first.")
     parser.add_argument("--skip-effort", action="store_true", help="Skip P5 (Neon xhigh vs base effort check).")
     parser.add_argument("--out-dir", type=str, default=str(SCRIPT_DIR / "calibration-runs"), help="Directory for saving raw calibration logs.")
     parser.add_argument("--apply-run", type=str, metavar="RUN_JSON", help="Re-solve and print summary from an existing saved run JSON without calling any models.")
@@ -754,6 +785,14 @@ def main(argv: list[str] | None = None) -> int:
         analysis = fit_calibration(raw.get("probes") or [])
         print_summary(analysis, run_path, raw.get("conversation_ids") or [])
         return 0
+
+    start_target: datetime.datetime | None = None
+    if args.start_at:
+        try:
+            start_target = parse_start_at(args.start_at)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     agy_bin = au.find_agy_binary(args.agy_bin)
     if not agy_bin:
@@ -783,13 +822,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.preflight:
         return 0
 
+    hour_guard = not args.no_hour_guard
+    if start_target is not None:
+        rem_s = max(0, int((start_target - datetime.datetime.now()).total_seconds()))
+        hrs, rem_m = divmod(rem_s // 60, 60)
+        log(
+            f"Preflight PASSED. Waiting until {start_target.strftime('%Y-%m-%d %H:%M:%S')} "
+            f"(in {hrs}h {rem_m}m) before starting probes..."
+        )
+        if hour_guard and not (args.safe_min_start <= start_target.minute <= args.safe_min_end):
+            log(
+                f"Note: target minute :{start_target.minute:02d} is outside safe window "
+                f":{args.safe_min_start:02d}..:{args.safe_min_end:02d}; hour guard will defer to :{args.safe_min_start:02d}."
+            )
+        wait_until(start_target)
+
     data_dirs = au.default_data_dirs()
     out_dir = Path(args.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     run_id = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_path = out_dir / f"calib-{run_id}.json"
 
-    hour_guard = not args.no_hour_guard
     wait_for_safe_minute(args.safe_min_start, args.safe_min_end, hour_guard)
     idle_snap = wait_for_idle(agy_bin, args.idle_seconds)
 

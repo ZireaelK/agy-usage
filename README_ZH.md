@@ -84,7 +84,7 @@ agy-usage --import-calibration /path/to/weights.json
 
 # 完整正交实测标定（同时测 cache / output / >200K / Carbon / Helium 相对倍率，总消耗约 0.1%~0.2%）
 python3 calibrate_bench.py --preflight
-python3 calibrate_bench.py     # 自动避开整点任务区间（仅在每小时 :18..:52 内执行）
+python3 calibrate_bench.py --start-at 03:30   # 立即预检登录与模型，然后等到 03:30 自动开跑（避开整点）
 ```
 
 ## 重要说明：不同套餐与 `Est.Wk%` 校准

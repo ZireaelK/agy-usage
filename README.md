@@ -84,7 +84,7 @@ agy-usage --import-calibration /path/to/weights.json
 
 # Full orthogonal benchmark (measures cache/output/>200K/Carbon/Helium ratios; ~0.1–0.2% Ultra cost)
 python3 calibrate_bench.py --preflight
-python3 calibrate_bench.py      # auto-avoids top-of-hour (:00..:17, :53..:59)
+python3 calibrate_bench.py --start-at 03:30   # preflights immediately, then runs at 03:30 (auto-avoids :00..:17, :53..:59)
 ```
 
 ## Important: Plan Tiers & `Est.Wk%` Calibration
