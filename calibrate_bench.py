@@ -460,17 +460,43 @@ def run_probe_group(
     settle_seconds: int,
     split_after_first: bool = False,
     second_probe_name: str | None = None,
+    warmup_turns: int = 0,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Run 1 or more turns in a single stream-json session, measuring quota delta cleanly."""
+    """Run 1 or more turns in a single stream-json session, measuring quota delta cleanly.
+
+    Reads q_before BEFORE starting StreamSession (or after optional warmup_turns settle)
+    to avoid transient quota reservation skew from session startup.
+    """
     results: list[dict[str, Any]] = []
+    # Capture baseline quota BEFORE spawning a new agy process when no warmup is used.
+    pre_session_q: dict[str, Any] | None = None
+    if warmup_turns == 0:
+        pre_session_q, err = read_quota_snapshot(agy_bin)
+        if err or not pre_session_q:
+            raise RuntimeError(f"Pre-probe quota read failed: {err}")
+
     sess = StreamSession(agy_bin, model, cwd)
     last_step_idx = -1
     try:
-        # Phase 1: Turn 1 (or all turns if not split)
-        phase1_prompts = [turn_prompts[0]] if split_after_first else turn_prompts
-        q_before, err = read_quota_snapshot(agy_bin)
-        if err or not q_before:
-            raise RuntimeError(f"Pre-probe quota read failed: {err}")
+        # Optional warmup turns (e.g. to accumulate >200K context across multiple <=40K user messages)
+        if warmup_turns > 0:
+            log(f"Running {warmup_turns} warmup turn(s) for {probe_name} on {model} to build context...")
+            for wi in range(warmup_turns):
+                res = sess.send_turn(turn_prompts[wi])
+                if res.get("status") != "SUCCESS":
+                    raise RuntimeError(f"{probe_name} warmup turn {wi+1} failed: {res.get('error') or res}")
+            time.sleep(settle_seconds)
+            cid_w = sess.conversation_id or ""
+            tp_w, last_step_idx = read_transcript_slice(data_dirs, cid_w, last_step_idx)
+            log(f"  Warmup complete: max_ctx={tp_w['max_prompt_tokens']:,} tokens")
+            pre_session_q, err = read_quota_snapshot(agy_bin)
+            if err or not pre_session_q:
+                raise RuntimeError(f"Post-warmup quota read failed: {err}")
+
+        remaining_prompts = turn_prompts[warmup_turns:]
+        phase1_prompts = [remaining_prompts[0]] if split_after_first else remaining_prompts
+        q_before = pre_session_q
+        assert q_before is not None
 
         log(f"Running {probe_name} on {model} ({len(phase1_prompts)} turn(s))...")
         headless_turns = []
@@ -486,6 +512,10 @@ def run_probe_group(
             )
             if res.get("status") != "SUCCESS":
                 raise RuntimeError(f"{probe_name} turn failed: {res.get('error') or res}")
+
+        # For single-phase probes, close session BEFORE reading settled quota so any hold is released.
+        if not (split_after_first and len(remaining_prompts) > 1):
+            sess.close()
 
         q_after, q_eval = read_after_settled(agy_bin, q_before, settle_seconds)
         cid = sess.conversation_id or ""
@@ -514,12 +544,12 @@ def run_probe_group(
         )
 
         # Phase 2: remaining turns on the SAME open session (cache-hit probe)
-        if split_after_first and len(turn_prompts) > 1:
+        if split_after_first and len(remaining_prompts) > 1:
             p2_name = second_probe_name or f"{probe_name}_cache"
             q_before2 = q_after
-            log(f"Running {p2_name} on same session {cid[:8]} ({len(turn_prompts) - 1} cache-hit turn(s))...")
+            log(f"Running {p2_name} on same session {cid[:8]} ({len(remaining_prompts) - 1} cache-hit turn(s))...")
             headless_turns2 = []
-            for p in turn_prompts[1:]:
+            for p in remaining_prompts[1:]:
                 res = sess.send_turn(p)
                 headless_turns2.append(
                     {
@@ -532,6 +562,7 @@ def run_probe_group(
                 if res.get("status") != "SUCCESS":
                     raise RuntimeError(f"{p2_name} turn failed: {res.get('error') or res}")
 
+            sess.close()
             q_after2, q_eval2 = read_after_settled(agy_bin, q_before2, settle_seconds)
             tp_stats2, last_step_idx = read_transcript_slice(data_dirs, cid, last_step_idx)
             p2_rec = {
@@ -621,6 +652,12 @@ def fit_calibration(probes: list[dict[str, Any]]) -> dict[str, Any]:
         warnings.append("Missing one of P1/P2/P3 core probes; cannot solve baseline rates.")
         return analysis
 
+    if p1[5] or p2[5] or p3[5]:
+        warnings.append(
+            "Core probe(s) P1/P2/P3 were contaminated; refusing to emit importable weights."
+        )
+        return analysis
+
     for label, p in (("P1", p1), ("P2", p2), ("P3", p3)):
         if p[4] > 200_000:
             warnings.append(f"{label} exceeded 200K context ({p[4]:,}); <=200K baseline may be skewed.")
@@ -658,52 +695,60 @@ def fit_calibration(probes: list[dict[str, Any]]) -> dict[str, Any]:
     # P4a: >200K input multiplier
     p4a = get_t("P4a_neon_in_gt200k")
     gt200k_in_mult = None
-    if p4a:
+    if p4a and not p4a[5]:
         if p4a[4] <= 200_000:
             warnings.append(f"P4a did NOT exceed 200K context (max_ctx={p4a[4]:,})!")
-        pred = baseline_pred(p4a[0], p4a[1], p4a[2])
-        if pred > 0:
-            gt200k_in_mult = p4a[3] / pred
-            solved["gt200k_in_mult"] = round(gt200k_in_mult, 4)
+        else:
+            pred = baseline_pred(p4a[0], p4a[1], p4a[2])
+            if pred > 0:
+                gt200k_in_mult = p4a[3] / pred
+                solved["gt200k_in_mult"] = round(gt200k_in_mult, 4)
 
     # P4b: >200K cache multiplier
     p4b = get_t("P4b_neon_cache_gt200k")
-    if p4b:
+    if p4b and not p4b[5]:
         if p4b[4] <= 200_000:
             warnings.append(f"P4b did NOT exceed 200K context (max_ctx={p4b[4]:,})!")
-        in_m = gt200k_in_mult if gt200k_in_mult else 1.0
-        rem_dw = p4b[3] - in_m * (p4b[0] * r_in + p4b[2] * r_out)
-        if p4b[1] > 0 and r_cache > 0:
-            solved["gt200k_cache_mult"] = round(rem_dw / (p4b[1] * r_cache), 4)
+        else:
+            in_m = gt200k_in_mult if gt200k_in_mult else 1.0
+            rem_dw = p4b[3] - in_m * (p4b[0] * r_in + p4b[2] * r_out)
+            if p4b[1] > 0 and r_cache > 0:
+                solved["gt200k_cache_mult"] = round(rem_dw / (p4b[1] * r_cache), 4)
 
     # P5: Neon xhigh vs medium
     p5 = get_t("P5_neon_xhigh_le200k")
-    if p5:
+    if p5 and not p5[5]:
         pred = baseline_pred(p5[0], p5[1], p5[2])
         if pred > 0:
             solved["neon_xhigh_vs_base_mult"] = round(p5[3] / pred, 4)
 
     # P6: Carbon relative multiplier
     p6 = get_t("P6_carbon_le200k")
-    if p6:
+    if p6 and not p6[5]:
         pred = baseline_pred(p6[0], p6[1], p6[2])
         if pred > 0:
             solved["carbon_mult"] = round(p6[3] / pred, 4)
 
     # P7: Helium relative multiplier
     p7 = get_t("P7_helium_le200k")
-    if p7:
+    if p7 and not p7[5]:
         pred = baseline_pred(p7[0], p7[1], p7[2])
         if pred > 0:
             solved["helium_mult"] = round(p7[3] / pred, 4)
 
     analysis["solved"] = solved
 
+    if not (0.001 <= w_cache <= 1.0) or not (0.5 <= w_out <= 30.0):
+        warnings.append(
+            f"Solved ratios look implausible (cache={w_cache:.4f}, out={w_out:.4f}); refusing to emit weights."
+        )
+        return analysis
+
     # Build ready-to-import weights payload for agy_usage.py
     rec_weights: dict[str, Any] = {
         "rate_per_weighted_token": r_in,
-        "cache_read": round(max(0.0, w_cache), 4),
-        "output": round(max(0.1, w_out), 4),
+        "cache_read": round(w_cache, 4),
+        "output": round(w_out, 4),
         "gt200k_mult": round(gt200k_in_mult, 4) if (gt200k_in_mult and gt200k_in_mult > 0) else 2.0,
         "model_mult": {
             "neon": 1.0,
@@ -766,8 +811,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--neon-xhigh-model", type=str, help="Override Neon xhigh model ID.")
     parser.add_argument("--carbon-model", type=str, help="Override Carbon model ID.")
     parser.add_argument("--helium-model", type=str, help="Override Helium model ID.")
-    parser.add_argument("--words-le200k", type=int, default=105_000, help="Word count for <=200K input probes (default: 105000).")
-    parser.add_argument("--words-gt200k", type=int, default=230_000, help="Word count for >200K input probe (default: 230000).")
+    parser.add_argument("--words-le200k", type=int, default=38_000, help="Word count per <=200K user turn (default: 38000, under agy's ~40K single-message cap).")
+    parser.add_argument("--gt200k-warmup-turns", type=int, default=5, help="Number of ~38K-word warmup turns to build >200K context before P4a/P4b (default: 5).")
     parser.add_argument("--idle-seconds", type=int, default=60, help="Seconds for pre-run idle check (default: 60).")
     parser.add_argument("--settle-seconds", type=int, default=8, help="Seconds to wait after each probe for quota settlement (default: 8).")
     parser.add_argument("--safe-min-start", type=int, default=18, help="Safe minute window start (default: 18, avoids :00 hourly jobs).")
@@ -857,6 +902,7 @@ def main(argv: list[str] | None = None) -> int:
             split: bool = False,
             second_name: str | None = None,
             retries: int = 1,
+            warmup_turns: int = 0,
         ) -> None:
             for attempt in range(retries + 1):
                 wait_for_safe_minute(args.safe_min_start, args.safe_min_end, hour_guard)
@@ -870,6 +916,7 @@ def main(argv: list[str] | None = None) -> int:
                     settle_seconds=args.settle_seconds,
                     split_after_first=split,
                     second_probe_name=second_name,
+                    warmup_turns=warmup_turns,
                 )
                 if cid:
                     conv_ids.append(cid)
@@ -902,17 +949,23 @@ def main(argv: list[str] | None = None) -> int:
             prompts=[generate_output_prompt()],
         )
 
-        # P4a + P4b: Neon >200K uncached input + 2x cache-hit turns
+        # P4a + P4b: Build >200K context across multiple ~38K-word warmup turns,
+        # then measure one fresh ~38K-word >200K input turn (P4a) + 2x >200K cache-hit turns (P4b).
+        p4_prompts = [
+            generate_payload(args.words_le200k, f"P4_warm_{i+1}")
+            for i in range(args.gt200k_warmup_turns)
+        ] + [
+            generate_payload(args.words_le200k, "P4a_gt200k_in"),
+            "Do NOT call any tools. Reply with ONLY: OK2",
+            "Do NOT call any tools. Reply with ONLY: OK3",
+        ]
         execute_with_retry(
             model=models["neon_base"],
             name="P4a_neon_in_gt200k",
-            prompts=[
-                generate_payload(args.words_gt200k, "P4_neon_gt200k"),
-                "Do NOT call any tools. Reply with ONLY: OK2",
-                "Do NOT call any tools. Reply with ONLY: OK3",
-            ],
+            prompts=p4_prompts,
             split=True,
             second_name="P4b_neon_cache_gt200k",
+            warmup_turns=args.gt200k_warmup_turns,
         )
 
         # P5: Neon xhigh vs base effort check

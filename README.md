@@ -89,7 +89,7 @@ python3 calibrate_bench.py --start-at 03:30   # preflights immediately, then run
 
 ## Important: Plan Tiers & `Est.Wk%` Calibration
 
-The built-in default `Est.Wk%` rate (`8.75e-10` weekly fraction per weighted input-equivalent token, using `in=1x`, `cache=0.1x`, `out=6x`, `>200K=2x`) was empirically calibrated on a **high-quota Google AI Ultra** pool.
+The built-in default `Est.Wk%` rate (`1.25e-9` weekly fraction per weighted Neon input-equivalent token, i.e., ~800M Neon input tokens per 100% weekly cycle) and token/model multipliers (`in=1x`, `cache=0.05x`, `out=5x`, `>200K=2x`; `Carbon=4x`, `Neon=1x` effort-invariant, `Helium=0.5x`) were empirically measured on a **high-quota Google AI Ultra** pool.
 
 - **If you are on Google AI Pro or another tier / quota size**, the default `Est.Wk%` will **not** match your plan's absolute percentage until you calibrate it (the raw token columns `New In / Cache Read / Out+Think / Total / >200K` are always exact).
 - **How to calibrate (takes ~1 minute)**:

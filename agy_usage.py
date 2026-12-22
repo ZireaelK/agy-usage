@@ -25,24 +25,25 @@ from typing import Any
 
 STATE_PATH = Path.home() / ".gemini" / "agy-usage-state.json"
 
-# Default weighting aligned with Gemini API pricing structure:
-#   uncached input = 1.0x, cache read = 0.1x, output (incl. thinking) = 6.0x
-#   >200K prompt context surcharge = 2.0x
-#   default rate_per_weighted_token calibrated empirically against gemini-weekly
+# Empirically measured weighting (Google AI Ultra baseline, 2026-12-22):
+#   uncached input = 1.0x, cache read = 0.05x, output (incl. thinking) = 5.0x
+#   model relative rates: Carbon = 4.0x, Neon = 1.0x (effort-invariant), Helium = 0.5x
+#   >200K prompt context surcharge = 2.0x (standard Gemini long-context tier)
+#   100% Ultra weekly pool ≈ 800M Neon input-equiv tokens (rate = 1.25e-9 / wtok)
 DEFAULT_WEIGHTS = {
-    "cache_read": 0.1,
-    "output": 6.0,
+    "cache_read": 0.05,
+    "output": 5.0,
     "gt200k_mult": 2.0,
     "model_mult": {
         "neon": 1.0,
-        "carbon": 0.9,
-        "helium": 0.25,
+        "carbon": 4.0,
+        "helium": 0.5,
         "hydrogen": 0.25,
-        "argon": 0.25,
-        "flash": 0.25,
+        "argon": 0.5,
+        "flash": 0.5,
     },
-    # Weekly quota fraction consumed per 1 weighted input-equivalent Neon token (<=200K)
-    "rate_per_weighted_token": 8.7466e-10,
+    # Weekly quota fraction consumed per 1 weighted Neon input-equivalent token (<=200K)
+    "rate_per_weighted_token": 1.25e-9,
 }
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -734,6 +735,7 @@ def print_report(
     share_mode: bool,
     quota_error: str | None = None,
     calibration_meta: dict[str, Any] | None = None,
+    effective_weights: dict[str, Any] | None = None,
 ) -> None:
     start_dt = parse_iso_utc(report["window"]["start"])
     end_dt = parse_iso_utc(report["window"]["end"])
@@ -794,16 +796,20 @@ def print_report(
         )
     )
     cal = calibration_meta or {}
+    ew = effective_weights or DEFAULT_WEIGHTS
+    w_desc = (
+        f"in=1x, cache={ew['cache_read']:g}x, out={ew['output']:g}x, >200K={ew['gt200k_mult']:g}x; "
+        f"Carbon={ew['model_mult'].get('carbon', 4.0):g}x, Neon=1x, Helium={ew['model_mult'].get('helium', 0.5):g}x"
+    )
     if cal.get("calibrated_at"):
         cal_day = str(cal["calibrated_at"])[:10]
-        cal_rate = cal.get("rate_per_weighted_token", DEFAULT_WEIGHTS["rate_per_weighted_token"])
+        cal_rate = ew["rate_per_weighted_token"]
         print(
-            f"\nNote: Est.Wk% uses your local calibrated rate ({cal_rate:.2e}/wtok, calibrated {cal_day}; "
-            "weights: in=1x, cache=0.1x, out=6x, >200K=2x)."
+            f"\nNote: Est.Wk% uses your local calibrated rate ({cal_rate:.2e}/wtok, calibrated {cal_day}; {w_desc})."
         )
     else:
         print(
-            "\nNote: Est.Wk% uses a default Ultra-tier baseline (in=1x, cache=0.1x, out=6x, >200K=2x). "
+            f"\nNote: Est.Wk% uses default Ultra-tier baseline ({w_desc}). "
             "On Pro or other tiers, run `--calibrate --apply` to calibrate for your own plan."
         )
 
@@ -965,8 +971,37 @@ def handle_import_calibration(state: dict[str, Any], raw_or_path: str) -> int:
         print("Error: expected a JSON object.", file=sys.stderr)
         return 1
 
+    # Reject contaminated benchmark run files before touching local state.
+    analysis = obj.get("analysis")
+    if isinstance(analysis, dict):
+        warns = analysis.get("warnings") or []
+        contam = [w for w in warns if "contaminated" in str(w).lower()]
+        if contam:
+            print(
+                "Error: refusing to import calibration from a contaminated benchmark run:\n  - "
+                + "\n  - ".join(str(w) for w in contam),
+                file=sys.stderr,
+            )
+            return 1
+
     # Accept either {"weights": {...}, "calibrated_at": ...} or a direct weights dict.
     incoming = obj.get("weights") if isinstance(obj.get("weights"), dict) else obj
+    if not isinstance(incoming, dict) or not incoming:
+        print("Error: no valid weights object found in calibration payload.", file=sys.stderr)
+        return 1
+
+    # Sanity-check core ratios if present.
+    if "cache_read" in incoming:
+        cr = incoming["cache_read"]
+        if not isinstance(cr, (int, float)) or not (0.001 <= cr <= 1.0):
+            print(f"Error: implausible cache_read ratio ({cr}); refusing import.", file=sys.stderr)
+            return 1
+    if "output" in incoming:
+        ot = incoming["output"]
+        if not isinstance(ot, (int, float)) or not (0.5 <= ot <= 30.0):
+            print(f"Error: implausible output ratio ({ot}); refusing import.", file=sys.stderr)
+            return 1
+
     w_cfg = state.setdefault("weights", {})
     applied_keys = []
     for k in ("cache_read", "output", "gt200k_mult", "rate_per_weighted_token"):
@@ -1136,6 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
         share_mode=args.share,
         quota_error=quota_error,
         calibration_meta=state.get("weights"),
+        effective_weights=weights,
     )
     return 0
 
