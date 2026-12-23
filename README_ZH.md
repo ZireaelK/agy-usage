@@ -89,7 +89,7 @@ python3 calibrate_bench.py --start-at 03:30   # 立即预检登录与模型，�
 
 ## 重要说明：不同套餐与 `Est.Wk%` 校准
 
-内置默认的 `Est.Wk%` 折算系数（`1.25e-9` 周额度占比 / 加权 Neon 输入等效 Token，即 100% 周额度约 `800M` Neon 新增输入）与各维度倍率（新增输入 `1x`、缓存命中 `0.05x`、输出 `5x`、`>200K` 长上下文 `2x`；模型倍率 `Carbon=4x`、`Neon=1x` 且与 effort 无关、`Helium=0.5x`）是在 **高配 Google AI Ultra** 套餐上实测标定得到的。
+内置默认的 `Est.Wk%` 折算系数（`1.25e-9` 周额度占比 / 加权 Neon 输入等效 Token，即 100% 周额度 = `800M` Neon 新增输入）与各维度倍率（新增输入 `1x`、缓存命中 `0.05x`、输出 `5x`、`>200K` 长上下文 `1x`；模型倍率 `Carbon=4x`、`Neon=1x` 且与 effort 无关、`Helium=0.5x`）是在 **高配 Google AI Ultra** 套餐上实测标定得到的。
 
 - **如果你使用的是 Google AI Pro 或其他额度档位的套餐**：未校准前，默认系数的 `Est.Wk%` 会明显偏低（不过 `New In / Cache Read / Out+Think / Total / >200K` 这些原始 Token 列始终准确）。
 - **1 分钟完成本套餐校准**：

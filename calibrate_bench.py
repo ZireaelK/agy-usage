@@ -784,7 +784,7 @@ def fit_calibration(
         "rate_per_weighted_token": r_in,
         "cache_read": round(w_cache, 4),
         "output": round(w_out, 4),
-        "gt200k_mult": round(gt200k_in_mult, 4) if (gt200k_in_mult and gt200k_in_mult > 0) else 2.0,
+        "gt200k_mult": round(gt200k_in_mult, 4) if (gt200k_in_mult and gt200k_in_mult > 0) else 1.0,
         "model_mult": {
             "neon": 1.0,
         },

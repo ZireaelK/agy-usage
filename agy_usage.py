@@ -25,15 +25,15 @@ from typing import Any
 
 STATE_PATH = Path.home() / ".gemini" / "agy-usage-state.json"
 
-# Empirically measured weighting (Google AI Ultra baseline, 2026-12-22):
+# Empirically measured weighting (Google AI Ultra baseline, 2026-12-22/23):
 #   uncached input = 1.0x, cache read = 0.05x, output (incl. thinking) = 5.0x
 #   model relative rates: Carbon = 4.0x, Neon = 1.0x (effort-invariant), Helium = 0.5x
-#   >200K prompt context surcharge = 2.0x (standard Gemini long-context tier)
-#   100% Ultra weekly pool ≈ 800M Neon input-equiv tokens (rate = 1.25e-9 / wtok)
+#   >200K prompt context surcharge = 1.0x (measured at 258K context on Neon: 1.000x)
+#   100% Ultra weekly pool = 800M Neon input-equiv tokens (rate = 1.25e-9 / wtok)
 DEFAULT_WEIGHTS = {
     "cache_read": 0.05,
     "output": 5.0,
-    "gt200k_mult": 2.0,
+    "gt200k_mult": 1.0,
     "model_mult": {
         "neon": 1.0,
         "carbon": 4.0,
@@ -42,7 +42,7 @@ DEFAULT_WEIGHTS = {
         "argon": 0.5,
         "flash": 0.5,
     },
-    # Weekly quota fraction consumed per 1 weighted Neon input-equivalent token (<=200K)
+    # Weekly quota fraction consumed per 1 weighted Neon input-equivalent token
     "rate_per_weighted_token": 1.25e-9,
 }
 
