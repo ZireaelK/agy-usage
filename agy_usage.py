@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -146,15 +147,24 @@ def save_state(state: dict[str, Any]) -> None:
         pass
 
 
+def _is_positive_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
 def get_effective_weights(state: dict[str, Any]) -> dict[str, Any]:
     w = json.loads(json.dumps(DEFAULT_WEIGHTS))
     custom = state.get("weights") or {}
     for k in ("cache_read", "output", "gt200k_mult", "rate_per_weighted_token"):
-        if k in custom and isinstance(custom[k], (int, float)) and custom[k] > 0:
+        if k in custom and _is_positive_finite_number(custom[k]):
             w[k] = float(custom[k])
     if isinstance(custom.get("model_mult"), dict):
         for mk, mv in custom["model_mult"].items():
-            if isinstance(mv, (int, float)) and mv > 0:
+            if _is_positive_finite_number(mv):
                 w["model_mult"][mk.lower()] = float(mv)
     return w
 
@@ -426,14 +436,32 @@ def extract_fallback_title(first_user_content: str) -> str:
     return text[:60]
 
 
+def _dedupe_data_dirs(data_dirs: list[Path]) -> list[Path]:
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for d in data_dirs:
+        try:
+            resolved = d.expanduser().resolve()
+        except OSError:
+            resolved = d.expanduser()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(resolved)
+    return unique
+
+
 def scan_usage(
     data_dirs: list[Path],
     start_utc: datetime.datetime,
     end_utc: datetime.datetime,
     weights: dict[str, Any],
+    *,
+    include_conversations: bool = True,
 ) -> dict[str, Any]:
-    meta, parents = load_metadata(data_dirs)
-    seen_steps: set[tuple[str, int]] = set()
+    resolved_dirs = _dedupe_data_dirs(data_dirs)
+    meta, parents = load_metadata(resolved_dirs) if include_conversations else ({}, {})
+    seen_events: set[tuple[str, Any, str, int, int, int, str]] = set()
 
     # model -> dict of counters
     def empty_bucket() -> dict[str, Any]:
@@ -456,7 +484,7 @@ def scan_usage(
     root_last_ts: dict[str, datetime.datetime] = {}
     fallback_titles: dict[str, str] = {}
 
-    for d in data_dirs:
+    for d in resolved_dirs:
         brain_dir = d / "brain"
         if not brain_dir.is_dir():
             continue
@@ -476,10 +504,11 @@ def scan_usage(
             if mtime < start_utc:
                 continue
 
-            root = resolve_root(cid, parents)
+            root = resolve_root(cid, parents) if include_conversations else cid
             last_model = "unknown"
             need_title = (
-                cid == root
+                include_conversations
+                and cid == root
                 and not (meta.get(root, {}).get("title"))
                 and root not in fallback_titles
             )
@@ -520,22 +549,26 @@ def scan_usage(
                     if ts < start_utc or ts > end_utc:
                         continue
 
-                    step_idx = obj.get("step_index")
-                    if isinstance(step_idx, int):
-                        key = (cid, step_idx)
-                        if key in seen_steps:
-                            continue
-                        seen_steps.add(key)
-
                     model = str(obj.get("model") or last_model)
                     inp = int(obj.get("input_tokens") or 0)
                     cache_read = int(obj.get("cache_read_tokens") or 0)
                     out = int(obj.get("output_tokens") or 0)
+
+                    # Deduplicate exact mirrored events across data_dirs without
+                    # dropping genuine retried/rewound/resumed calls sharing step_index.
+                    step_idx = obj.get("step_index")
+                    ev_type = str(obj.get("type") or "")
+                    ev_key = (cid, step_idx, str(ts_str), inp, cache_read, out, ev_type)
+                    if ev_key in seen_events:
+                        continue
+                    seen_events.add(ev_key)
+
                     total = inp + cache_read + out
                     gt200k = (inp + cache_read) > 200_000
                     w_tok = step_weighted_tokens(model, inp, cache_read, out, weights)
 
-                    for target in (by_model[model], by_root[root][model]):
+                    targets = (by_model[model], by_root[root][model]) if include_conversations else (by_model[model],)
+                    for target in targets:
                         target["steps"] += 1
                         if gt200k:
                             target["steps_gt200k"] += 1
@@ -546,10 +579,11 @@ def scan_usage(
                         target["total_tokens"] += total
                         target["weighted_tokens"] += w_tok
 
-                    if cid != root:
-                        children_per_root[root].add(cid)
-                    if root not in root_last_ts or ts > root_last_ts[root]:
-                        root_last_ts[root] = ts
+                    if include_conversations:
+                        if cid != root:
+                            children_per_root[root].add(cid)
+                        if root not in root_last_ts or ts > root_last_ts[root]:
+                            root_last_ts[root] = ts
 
     rate = weights["rate_per_weighted_token"]
 
@@ -694,11 +728,41 @@ def truncate_display(s: str, max_w: int) -> str:
     return "".join(out)
 
 
+def redact_quota_error(quota_error: str | None) -> str:
+    """Return a coarse, privacy-safe quota status string with no paths, emails, or stderr."""
+    if not quota_error:
+        return "offline mode"
+    low = quota_error.lower()
+    if "not found" in low:
+        return "agy CLI not found"
+    if "timed out" in low:
+        return "quota query timed out"
+    if "no weekly reset_time" in low:
+        return "weekly reset time unavailable"
+    return "quota query failed"
+
+
+def sanitize_buckets_for_share(buckets: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Allowlist only non-identifying bucket fields for `--share --json` output."""
+    sanitized: dict[str, dict[str, Any]] = {}
+    for bid, b in buckets.items():
+        sanitized[bid] = {
+            "id": b.get("id", bid),
+            "window": b.get("window", ""),
+            "remaining_fraction": b.get("remaining_fraction"),
+            "reset_time": b.get("reset_time"),
+        }
+    return sanitized
+
+
 def print_quota_header(
-    buckets: dict[str, dict[str, Any]], quota_error: str | None = None
+    buckets: dict[str, dict[str, Any]],
+    quota_error: str | None = None,
+    *,
+    share_mode: bool = False,
 ) -> None:
     if not buckets:
-        reason = quota_error or "offline mode"
+        reason = redact_quota_error(quota_error) if share_mode else (quota_error or "offline mode")
         print(f"Quota         : unavailable ({reason})")
         return
     gw = buckets.get("gemini-weekly")
@@ -743,12 +807,12 @@ def print_report(
     if share_mode:
         print(f"=== Antigravity Usage Summary ({label}) ===")
         print(f"Window: {fmt_local(start_dt)} -> {fmt_local(end_dt)}")
-        print_quota_header(buckets, quota_error)
+        print_quota_header(buckets, quota_error, share_mode=True)
         print()
     else:
         print(f"=== Antigravity Usage Report: {label} ===")
         print(f"Window        : {fmt_local(start_dt)} -> {fmt_local(end_dt)}")
-        print_quota_header(buckets, quota_error)
+        print_quota_header(buckets, quota_error, share_mode=False)
         print(
             f"Local Scope   : {report['root_conversations']} conversations"
             + (f" (+{report['subagent_dirs']} subagents rolled up)" if report["subagent_dirs"] else "")
@@ -959,9 +1023,13 @@ def handle_export_calibration(state: dict[str, Any]) -> int:
 
 def handle_import_calibration(state: dict[str, Any], raw_or_path: str) -> int:
     text = raw_or_path.strip()
-    p = Path(text).expanduser()
-    if p.is_file():
-        text = p.read_text(encoding="utf-8")
+    if not text.startswith("{"):
+        try:
+            p = Path(text).expanduser()
+            if p.is_file():
+                text = p.read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            pass
     try:
         obj = json.loads(text)
     except Exception as exc:
@@ -993,25 +1061,25 @@ def handle_import_calibration(state: dict[str, Any], raw_or_path: str) -> int:
     # Sanity-check core ratios if present.
     if "cache_read" in incoming:
         cr = incoming["cache_read"]
-        if not isinstance(cr, (int, float)) or not (0.001 <= cr <= 1.0):
+        if not _is_positive_finite_number(cr) or not (0.001 <= cr <= 1.0):
             print(f"Error: implausible cache_read ratio ({cr}); refusing import.", file=sys.stderr)
             return 1
     if "output" in incoming:
         ot = incoming["output"]
-        if not isinstance(ot, (int, float)) or not (0.5 <= ot <= 30.0):
+        if not _is_positive_finite_number(ot) or not (0.5 <= ot <= 30.0):
             print(f"Error: implausible output ratio ({ot}); refusing import.", file=sys.stderr)
             return 1
 
     w_cfg = state.setdefault("weights", {})
     applied_keys = []
     for k in ("cache_read", "output", "gt200k_mult", "rate_per_weighted_token"):
-        if k in incoming and isinstance(incoming[k], (int, float)) and incoming[k] > 0:
+        if k in incoming and _is_positive_finite_number(incoming[k]):
             w_cfg[k] = float(incoming[k])
             applied_keys.append(k)
     if isinstance(incoming.get("model_mult"), dict):
         mm = w_cfg.setdefault("model_mult", {})
         for mk, mv in incoming["model_mult"].items():
-            if isinstance(mv, (int, float)) and mv > 0:
+            if _is_positive_finite_number(mv):
                 mm[str(mk).lower()] = float(mv)
         applied_keys.append("model_mult")
     cal_at = obj.get("calibrated_at") or incoming.get("calibrated_at")
@@ -1115,8 +1183,12 @@ def main(argv: list[str] | None = None) -> int:
 
     # Resolve time window.
     if args.since:
-        start_utc = parse_date_arg(args.since, is_end=False)
-        end_utc = parse_date_arg(args.until, is_end=True) if args.until else now
+        try:
+            start_utc = parse_date_arg(args.since, is_end=False)
+            end_utc = parse_date_arg(args.until, is_end=True) if args.until else now
+        except ValueError as exc:
+            print(f"Error: invalid date argument: {exc}", file=sys.stderr)
+            return 1
         label = f"Custom ({args.since} -> {args.until or 'now'})"
     elif args.days is not None:
         end_utc = now
@@ -1144,22 +1216,36 @@ def main(argv: list[str] | None = None) -> int:
         start_utc = now - datetime.timedelta(days=7)
         label = "Last 7 Days (quota unavailable)"
 
-    report = scan_usage(data_dirs, start_utc, end_utc, weights)
+    report = scan_usage(
+        data_dirs,
+        start_utc,
+        end_utc,
+        weights,
+        include_conversations=not args.share,
+    )
 
     if args.json:
-        out_obj: dict[str, Any] = {
-            "label": label,
-            "quota": buckets,
-            "window": report["window"],
-            "root_conversations": report["root_conversations"],
-            "subagent_dirs": report["subagent_dirs"],
-            "totals": report["totals"],
-            "by_model": report["by_model"],
-        }
-        if not args.share:
-            out_obj["conversations"] = (
-                report["conversations"] if args.top <= 0 else report["conversations"][: args.top]
-            )
+        if args.share:
+            out_obj: dict[str, Any] = {
+                "label": label,
+                "quota": sanitize_buckets_for_share(buckets),
+                "window": report["window"],
+                "totals": report["totals"],
+                "by_model": report["by_model"],
+            }
+        else:
+            out_obj = {
+                "label": label,
+                "quota": buckets,
+                "window": report["window"],
+                "root_conversations": report["root_conversations"],
+                "subagent_dirs": report["subagent_dirs"],
+                "totals": report["totals"],
+                "by_model": report["by_model"],
+                "conversations": (
+                    report["conversations"] if args.top <= 0 else report["conversations"][: args.top]
+                ),
+            }
         print(json.dumps(out_obj, ensure_ascii=False, indent=2))
         return 0
 
